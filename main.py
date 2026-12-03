@@ -1,12 +1,14 @@
 import os
 import re
 import json
+from datetime import datetime, timezone, timedelta
 import requests
 import openpyxl
 
 TOKEN = os.environ["BOT_TOKEN"]
 TARGET_CLASS = "10-2"
 API = f"https://api.telegram.org/bot{TOKEN}"
+TZ = timezone(timedelta(hours=4))
 
 DAY_MAP = {
     "понедельник": "1",
@@ -17,6 +19,17 @@ DAY_MAP = {
     "суббота": "6",
 }
 
+
+def send_msg(chat_id, text):
+    if not chat_id:
+        return
+    requests.post(
+        f"{API}/sendMessage",
+        json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+        timeout=15,
+    )
+
+
 def get_merged_value(ws, row, col):
     cell = ws.cell(row, col)
     if cell.value is not None:
@@ -26,11 +39,13 @@ def get_merged_value(ws, row, col):
             return ws.cell(rng.min_row, rng.min_col).value
     return None
 
+
 def clean_time(val):
     if not val:
         return ""
     m = re.search(r"(\d{1,2})[.:](\d{2})", str(val))
     return f"{int(m.group(1)):02d}:{m.group(2)}" if m else ""
+
 
 def clean_room(val):
     if val is None:
@@ -39,6 +54,7 @@ def clean_room(val):
     if s.endswith(".0"):
         s = s[:-2]
     return "" if s.lower() in ("none", "каб.", "каб") else s
+
 
 def parse_excel(filepath):
     wb = openpyxl.load_workbook(filepath, data_only=True)
@@ -55,7 +71,7 @@ def parse_excel(filepath):
             break
 
     if not target_col:
-        raise ValueError(f"Класс {TARGET_CLASS} не найден")
+        raise ValueError(f"Класс {TARGET_CLASS} не найден в таблице")
 
     days = {str(i): [] for i in range(1, 7)}
     current_day = None
@@ -82,18 +98,20 @@ def parse_excel(filepath):
         days[current_day].append({
             "time": clean_time(ws.cell(r, 3).value),
             "name": subj_str,
-            "room": clean_room(get_merged_value(ws, r, target_col + 1))
+            "room": clean_room(get_merged_value(ws, r, target_col + 1)),
         })
 
-    return {"days": days}
+    now_str = datetime.now(TZ).strftime("%d.%m %H:%M")
+    return {"updated_at": now_str, "days": days}
+
 
 def main():
-    updates = requests.get(f"{API}/getUpdates").json().get("result", [])
+    updates = requests.get(f"{API}/getUpdates", timeout=15).json().get("result", [])
     if not updates:
         print("Новых сообщений нет.")
         return
 
-    latest_file_id = None
+    latest_file = None
     max_update_id = 0
 
     for u in updates:
@@ -101,22 +119,50 @@ def main():
         msg = u.get("message", {})
         doc = msg.get("document")
         if doc and doc.get("file_name", "").endswith(".xlsx"):
-            latest_file_id = doc["file_id"]
+            latest_file = {
+                "file_id": doc["file_id"],
+                "file_name": doc["file_name"],
+                "chat_id": msg.get("chat", {}).get("id"),
+            }
 
-    if latest_file_id:
-        file_info = requests.get(f"{API}/getFile", params={"file_id": latest_file_id}).json()
-        file_path = file_info["result"]["file_path"]
-        file_data = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{file_path}").content
+    if latest_file:
+        try:
+            file_info = requests.get(
+                f"{API}/getFile", params={"file_id": latest_file["file_id"]}, timeout=15
+            ).json()
+            file_path = file_info["result"]["file_path"]
+            file_data = requests.get(
+                f"https://api.telegram.org/file/bot{TOKEN}/{file_path}", timeout=30
+            ).content
 
-        with open("latest.xlsx", "wb") as f:
-            f.write(file_data)
+            with open("latest.xlsx", "wb") as f:
+                f.write(file_data)
 
-        data = parse_excel("latest.xlsx")
-        with open("schedule.json", "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        print("Расписание успешно обновлено!")
+            data = parse_excel("latest.xlsx")
+            with open("schedule.json", "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
 
-    requests.get(f"{API}/getUpdates", params={"offset": max_update_id + 1})
+            total_lessons = sum(len(v) for v in data["days"].values())
+            active_days = sum(1 for v in data["days"].values() if v)
+
+            send_msg(
+                latest_file["chat_id"],
+                f"✅ <b>Расписание {TARGET_CLASS} обновлено</b>\n\n"
+                f"📄 Файл: <code>{latest_file['file_name']}</code>\n"
+                f"📚 Загружено: {total_lessons} ур. ({active_days} дн.)\n"
+                f"🕒 Время: {data['updated_at']}\n\n"
+                f"<i>Виджет на iPhone подтянет изменения автоматически.</i>",
+            )
+            print("Расписание успешно обновлено!")
+        except Exception as e:
+            send_msg(
+                latest_file["chat_id"],
+                f"❌ <b>Ошибка обновления</b>\n<code>{e}</code>",
+            )
+            raise
+
+    requests.get(f"{API}/getUpdates", params={"offset": max_update_id + 1}, timeout=15)
+
 
 if __name__ == "__main__":
     main()
