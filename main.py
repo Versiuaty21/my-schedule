@@ -23,11 +23,14 @@ DAY_MAP = {
 def send_msg(chat_id, text):
     if not chat_id:
         return
-    requests.post(
-        f"{API}/sendMessage",
-        json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
-        timeout=15,
-    )
+    try:
+        requests.post(
+            f"{API}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=15,
+        )
+    except Exception as e:
+        print(f"Ошибка отправки сообщения: {e}")
 
 
 def get_merged_value(ws, row, col):
@@ -106,7 +109,8 @@ def parse_excel(filepath):
 
 
 def main():
-    updates = requests.get(f"{API}/getUpdates", timeout=15).json().get("result", [])
+    resp = requests.get(f"{API}/getUpdates", timeout=15).json()
+    updates = resp.get("result", [])
     if not updates:
         print("Новых сообщений нет.")
         return
@@ -116,14 +120,19 @@ def main():
 
     for u in updates:
         max_update_id = max(max_update_id, u["update_id"])
-        msg = u.get("message", {})
+        msg = u.get("message") or u.get("edited_message") or u.get("channel_post") or {}
         doc = msg.get("document")
-        if doc and doc.get("file_name", "").endswith(".xlsx"):
-            latest_file = {
-                "file_id": doc["file_id"],
-                "file_name": doc["file_name"],
-                "chat_id": msg.get("chat", {}).get("id"),
-            }
+        chat_id = msg.get("chat", {}).get("id")
+        if doc:
+            fname = doc.get("file_name", "")
+            if fname.lower().endswith(".xlsx"):
+                latest_file = {
+                    "file_id": doc["file_id"],
+                    "file_name": fname,
+                    "chat_id": chat_id,
+                }
+            else:
+                send_msg(chat_id, f"⚠️ Нужен файл <b>.xlsx</b>, а пришёл <code>{fname}</code>")
 
     if latest_file:
         try:
@@ -147,18 +156,13 @@ def main():
 
             send_msg(
                 latest_file["chat_id"],
-                f"✅ <b>Расписание {TARGET_CLASS} обновлено</b>\n\n"
-                f"📄 Файл: <code>{latest_file['file_name']}</code>\n"
-                f"📚 Загружено: {total_lessons} ур. ({active_days} дн.)\n"
-                f"🕒 Время: {data['updated_at']}\n\n"
-                f"<i>Виджет на iPhone подтянет изменения автоматически.</i>",
+                f"✅ <b>Расписание {TARGET_CLASS} обновлено</b>\n"
+                f"📄 <code>{latest_file['file_name']}</code>\n"
+                f"📚 {total_lessons} ур. ({active_days} дн.) • {data['updated_at']}",
             )
             print("Расписание успешно обновлено!")
         except Exception as e:
-            send_msg(
-                latest_file["chat_id"],
-                f"❌ <b>Ошибка обновления</b>\n<code>{e}</code>",
-            )
+            send_msg(latest_file["chat_id"], f"❌ <b>Ошибка обновления</b>\n<code>{e}</code>")
             raise
 
     requests.get(f"{API}/getUpdates", params={"offset": max_update_id + 1}, timeout=15)
